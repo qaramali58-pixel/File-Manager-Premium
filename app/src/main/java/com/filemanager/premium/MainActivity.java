@@ -1,0 +1,1411 @@
+package com.filemanager.premium;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.Dialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
+import android.media.MediaPlayer;
+import android.media.PlaybackParams;
+import android.media.audiofx.Equalizer;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
+import android.view.Window;
+import android.widget.ArrayAdapter;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
+
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+public class MainActivity extends Activity {
+
+    private static final int REQ_STORAGE_PERMS = 1001;
+    private static final int REQ_PICK_FILE = 1002;
+
+    private static class FileEntry {
+        final boolean isDir;
+        final boolean isVirtualApps;
+        final File file;
+        final String name;
+        final String key;
+
+        FileEntry(boolean isDir, File file, String name, String key) {
+            this(isDir, false, file, name, key);
+        }
+
+        FileEntry(boolean isDir, boolean isVirtualApps, File file, String name, String key) {
+            this.isDir = isDir;
+            this.isVirtualApps = isVirtualApps;
+            this.file = file;
+            this.name = name;
+            this.key = key;
+        }
+    }
+
+    private static class MediaItem {
+        final String name;
+        final String path;
+
+        MediaItem(String name, String path) {
+            this.name = name;
+            this.path = path;
+        }
+    }
+
+    private List<FileHelper.StorageItem> availableStorages = new ArrayList<>();
+    private FileHelper.StorageItem selectedStorage;
+    private int selectedStorageIndex = 0;
+    private String currentDir = "/storage/emulated/0";
+    private final List<String> navStack = new ArrayList<>();
+    private List<FileEntry> currentEntries = new ArrayList<>();
+    private final Map<String, Boolean> selectedMap = new HashMap<>();
+
+    private boolean inAppsFolder = false;
+    private boolean selectionMode = false;
+    private boolean updatingSelectAll = false;
+    private boolean updatingSearchText = false;
+
+    private String transferMode = null; // "copy" or "move"
+    private final List<String> transferPaths = new ArrayList<>();
+
+    // UI references
+    private EditText searchEdit;
+    private CheckBox selectAllCheck;
+    private LinearLayout actionRow;
+    private LinearLayout pasteRow;
+    private ListView listView;
+    private final ArrayList<String> adapterItems = new ArrayList<>();
+    private ArrayAdapter<String> adapter;
+
+    // Media player state
+    private final List<MediaItem> mediaList = new ArrayList<>();
+    private int mediaIndex = 0;
+    private boolean repeatEnabled = false;
+    private MediaPlayer mediaPlayer;
+    private Equalizer equalizerFx;
+    private Dialog playerDialog;
+    private final Handler playerHandler = new Handler(Looper.getMainLooper());
+    private Runnable playerTickRunnable;
+    private AudioManager.OnAudioFocusChangeListener focusListener;
+    private AudioFocusRequest audioFocusRequest;
+    private boolean hasAudioFocus = false;
+
+    private TextView titleTvRef;
+    private TextView progressTvRef;
+    private Button playPauseBtnRef;
+    private Button repeatBtnRef;
+
+    private final float[] pitchValues = {0f, 1.1f, 1.2f, 1.3f, 1.4f, 1.5f, 1.6f, 1.7f, 1.8f, 1.9f, 1.10f};
+    private final String[] pitchLabels = {"0 (Normal)", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "1.10"};
+    private int pitchIndex = 0;
+
+    private final float[] speedValues = {1.0f, 1.1f, 1.2f, 1.3f, 1.4f, 1.5f, 1.6f, 1.7f, 1.8f, 1.9f, 1.10f};
+    private final String[] speedLabels = {"1.0 (Normal)", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "1.10"};
+    private int speedIndex = 0;
+
+    private final float[] eqValues = {1.0f, 1.1f, 1.2f, 1.3f, 1.4f, 1.5f, 1.6f, 1.7f, 1.8f, 1.9f, 1.10f};
+    private final String[] eqLabels = {"1.0 (Normal)", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "1.10"};
+    private int eqIndex = 0;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        ErrorLogManager.installCrashHandler(this);
+
+        availableStorages = FileHelper.getAvailableStorages(this);
+        selectedStorageIndex = 0;
+        selectedStorage = availableStorages.get(0);
+        currentDir = FileHelper.normalizePath(selectedStorage.path);
+
+        buildUi();
+        ensureStoragePermissions();
+        loadFolder(currentDir, "", null);
+    }
+
+    private void buildUi() {
+        LinearLayout rootLayout = new LinearLayout(this);
+        rootLayout.setOrientation(LinearLayout.VERTICAL);
+        rootLayout.setBackgroundColor(Color.WHITE);
+
+        // Top Bar
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+        topRow.setPadding(12, 16, 12, 16);
+        topRow.setBackgroundColor(Color.parseColor("#1565C0"));
+
+        TextView titleView = new TextView(this);
+        titleView.setText("File Manager Premium");
+        titleView.setContentDescription("File Manager Premium");
+        titleView.setTextSize(15);
+        titleView.setTextColor(Color.WHITE);
+        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setSingleLine(true);
+        titleView.setPadding(6, 0, 8, 0);
+
+        searchEdit = new EditText(this);
+        searchEdit.setHint("Search edit box");
+        searchEdit.setContentDescription("Search edit box");
+        searchEdit.setSingleLine(true);
+        searchEdit.setTextSize(14);
+        searchEdit.setMinimumWidth(110);
+        searchEdit.setTextColor(Color.parseColor("#111111"));
+        searchEdit.setHintTextColor(Color.parseColor("#666666"));
+        searchEdit.setBackgroundColor(Color.WHITE);
+        searchEdit.setPadding(12, 8, 12, 8);
+
+        Button openFileBtn = new Button(this);
+        openFileBtn.setText("Open File");
+        openFileBtn.setContentDescription("Open File");
+        openFileBtn.setTextSize(12);
+        openFileBtn.setTextColor(Color.WHITE);
+        openFileBtn.setBackgroundColor(Color.parseColor("#1976D2"));
+        openFileBtn.setPadding(12, 8, 12, 8);
+
+        selectAllCheck = new CheckBox(this);
+        selectAllCheck.setText("Select All");
+        selectAllCheck.setContentDescription("Select All");
+        selectAllCheck.setTextSize(12);
+        selectAllCheck.setTextColor(Color.WHITE);
+        selectAllCheck.setVisibility(View.GONE);
+
+        topRow.addView(titleView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams editLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        editLp.setMargins(6, 0, 6, 0);
+        topRow.addView(searchEdit, editLp);
+        LinearLayout.LayoutParams openLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        openLp.setMargins(0, 0, 6, 0);
+        topRow.addView(openFileBtn, openLp);
+        topRow.addView(selectAllCheck);
+
+        // Action Bar (Share, Move, Copy, Delete)
+        actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        actionRow.setGravity(Gravity.CENTER);
+        actionRow.setPadding(10, 8, 10, 8);
+        actionRow.setBackgroundColor(Color.parseColor("#E3F2FD"));
+        actionRow.setVisibility(View.GONE);
+
+        Button shareBtn = makeActionBtn(actionRow, "Share");
+        Button moveBtn = makeActionBtn(actionRow, "Move");
+        Button copyBtn = makeActionBtn(actionRow, "Copy");
+        Button deleteBtn = makeActionBtn(actionRow, "Delete");
+
+        // Paste Bar
+        pasteRow = new LinearLayout(this);
+        pasteRow.setOrientation(LinearLayout.HORIZONTAL);
+        pasteRow.setGravity(Gravity.CENTER);
+        pasteRow.setPadding(10, 8, 10, 8);
+        pasteRow.setBackgroundColor(Color.parseColor("#FFF8E1"));
+        pasteRow.setVisibility(View.GONE);
+
+        Button pasteBtn = new Button(this);
+        pasteBtn.setText("Paste");
+        pasteBtn.setContentDescription("Paste");
+        pasteBtn.setTextSize(14);
+        pasteBtn.setTextColor(Color.WHITE);
+        pasteBtn.setBackgroundColor(Color.parseColor("#2E7D32"));
+
+        Button cancelTransferBtn = new Button(this);
+        cancelTransferBtn.setText("Cancel");
+        cancelTransferBtn.setContentDescription("Cancel transfer");
+        cancelTransferBtn.setTextSize(14);
+        cancelTransferBtn.setTextColor(Color.WHITE);
+        cancelTransferBtn.setBackgroundColor(Color.parseColor("#C62828"));
+
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        pLp.setMargins(4, 0, 4, 0);
+        pasteRow.addView(pasteBtn, pLp);
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        cLp.setMargins(4, 0, 4, 0);
+        pasteRow.addView(cancelTransferBtn, cLp);
+
+        // File List
+        listView = new ListView(this);
+        listView.setBackgroundColor(Color.WHITE);
+        listView.setDividerHeight(1);
+        adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, adapterItems);
+        listView.setAdapter(adapter);
+
+        // Bottom Bar
+        LinearLayout bottomBar = new LinearLayout(this);
+        bottomBar.setOrientation(LinearLayout.VERTICAL);
+        bottomBar.setPadding(14, 10, 14, 14);
+        bottomBar.setBackgroundColor(Color.parseColor("#F5F5F5"));
+
+        Button moreOptionBtn = new Button(this);
+        moreOptionBtn.setText("More option");
+        moreOptionBtn.setContentDescription("More option");
+        moreOptionBtn.setTextSize(15);
+        moreOptionBtn.setTextColor(Color.WHITE);
+        moreOptionBtn.setBackgroundColor(Color.parseColor("#1976D2"));
+        moreOptionBtn.setPadding(16, 14, 16, 14);
+
+        Button backButton = new Button(this);
+        backButton.setText("Back");
+        backButton.setContentDescription("Back");
+        backButton.setTextSize(15);
+        backButton.setTextColor(Color.WHITE);
+        backButton.setBackgroundColor(Color.parseColor("#0D47A1"));
+        backButton.setPadding(16, 14, 16, 14);
+        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        backLp.setMargins(0, 8, 0, 0);
+
+        bottomBar.addView(moreOptionBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        bottomBar.addView(backButton, backLp);
+
+        rootLayout.addView(topRow);
+        rootLayout.addView(actionRow);
+        rootLayout.addView(pasteRow);
+        rootLayout.addView(listView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        rootLayout.addView(bottomBar);
+
+        setContentView(rootLayout);
+
+        // Listeners
+        searchEdit.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (!updatingSearchText) {
+                    String q = s == null ? "" : s.toString();
+                    if (inAppsFolder) {
+                        loadAppsFolder(q, null);
+                    } else {
+                        loadFolder(currentDir, q, null);
+                    }
+                }
+            }
+        });
+
+        openFileBtn.setOnClickListener(v -> showStorageSwitcherDialog());
+
+        selectAllCheck.setOnCheckedChangeListener((buttonView, isChecked) -> {
+            if (updatingSelectAll) return;
+            selectedMap.clear();
+            if (isChecked) {
+                for (FileEntry entry : currentEntries) {
+                    if (!entry.isVirtualApps) {
+                        selectedMap.put(entry.key, true);
+                    }
+                }
+            }
+            refreshAdapter(isChecked ? "All selected" : "Selection cleared");
+        });
+
+        shareBtn.setOnClickListener(v -> shareSelectedFiles());
+        moveBtn.setOnClickListener(v -> startTransfer("move"));
+        copyBtn.setOnClickListener(v -> startTransfer("copy"));
+        deleteBtn.setOnClickListener(v -> confirmDeleteSelected());
+
+        pasteBtn.setOnClickListener(v -> performPaste());
+        cancelTransferBtn.setOnClickListener(v -> {
+            transferMode = null;
+            transferPaths.clear();
+            syncBars();
+            announce(listView, "Transfer cancelled");
+        });
+
+        moreOptionBtn.setOnClickListener(v -> showMoreOptionDialog());
+        backButton.setOnClickListener(v -> handleBackAction());
+
+        listView.setOnItemLongClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= currentEntries.size()) return true;
+            FileEntry item = currentEntries.get(position);
+            if (item.isVirtualApps) return true;
+            selectionMode = true;
+            boolean next = !Boolean.TRUE.equals(selectedMap.get(item.key));
+            selectedMap.put(item.key, next);
+            refreshAdapter((next ? "Checked " : "Not checked ") + item.name);
+            return true;
+        });
+
+        listView.setOnItemClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= currentEntries.size()) return;
+            FileEntry item = currentEntries.get(position);
+            if (selectionMode) {
+                if (item.isVirtualApps) return;
+                boolean next = !Boolean.TRUE.equals(selectedMap.get(item.key));
+                selectedMap.put(item.key, next);
+                refreshAdapter((next ? "Checked " : "Not checked ") + item.name);
+                return;
+            }
+            if (item.isVirtualApps) {
+                navStack.add(currentDir);
+                inAppsFolder = true;
+                selectionMode = false;
+                selectedMap.clear();
+                setSearchTextQuiet("");
+                loadAppsFolder("", "Loading Apps");
+                return;
+            }
+            if (item.isDir) {
+                navStack.add(currentDir);
+                inAppsFolder = false;
+                selectionMode = false;
+                selectedMap.clear();
+                setSearchTextQuiet("");
+                loadFolder(FileHelper.normalizePath(item.file.getAbsolutePath()), "", null);
+            } else if (FileHelper.isMediaFile(item.name)) {
+                openPlayerDialog(item.file);
+            } else {
+                openExternalFile(item.file);
+            }
+        });
+    }
+
+    private Button makeActionBtn(LinearLayout parent, String label) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setContentDescription(label);
+        b.setTextSize(13);
+        b.setTextColor(Color.WHITE);
+        b.setBackgroundColor(Color.parseColor("#1565C0"));
+        b.setPadding(8, 10, 8, 10);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(4, 0, 4, 0);
+        parent.addView(b, lp);
+        return b;
+    }
+
+    private void safeToast(String msg) {
+        runOnUiThread(() -> {
+            try {
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private void announce(View view, String msg) {
+        try {
+            if (view != null && msg != null) {
+                view.announceForAccessibility(msg);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void ensureStoragePermissions() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (!Environment.isExternalStorageManager()) {
+                    new AlertDialog.Builder(this)
+                            .setTitle("Storage Access Required")
+                            .setMessage("Files ko dekhne aur manage karne ke liye All Files Access permission allow karein.")
+                            .setPositiveButton("Allow", (d, w) -> {
+                                try {
+                                    Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                                    intent.setData(Uri.parse("package:" + getPackageName()));
+                                    startActivity(intent);
+                                } catch (Exception e) {
+                                    try {
+                                        startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                                    } catch (Exception ex) {
+                                        ErrorLogManager.logError(this, "AllFilesAccess", ex);
+                                    }
+                                }
+                            })
+                            .setNegativeButton("Later", null)
+                            .show();
+                }
+            }
+
+            List<String> needed = new ArrayList<>();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    needed.add(Manifest.permission.READ_MEDIA_AUDIO);
+                }
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED) {
+                    needed.add(Manifest.permission.READ_MEDIA_VIDEO);
+                }
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES) != PackageManager.PERMISSION_GRANTED) {
+                    needed.add(Manifest.permission.READ_MEDIA_IMAGES);
+                }
+            } else {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                    needed.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+                }
+                if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q) {
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                        needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+                    }
+                }
+            }
+            if (!needed.isEmpty()) {
+                ActivityCompat.requestPermissions(this, needed.toArray(new String[0]), REQ_STORAGE_PERMS);
+            }
+        } catch (Exception e) {
+            ErrorLogManager.logError(this, "ensureStoragePermissions", e);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_STORAGE_PERMS) {
+            if (inAppsFolder) {
+            loadAppsFolder(getSearchText(), null);
+        } else {
+            loadFolder(currentDir, getSearchText(), null);
+        }
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        availableStorages = FileHelper.getAvailableStorages(this);
+        String prevPath = (selectedStorage != null) ? FileHelper.normalizePath(selectedStorage.path) : "";
+        int matchedIndex = 0;
+        for (int i = 0; i < availableStorages.size(); i++) {
+            if (FileHelper.normalizePath(availableStorages.get(i).path).equals(prevPath)) {
+                matchedIndex = i;
+                break;
+            }
+        }
+        selectedStorageIndex = matchedIndex;
+        selectedStorage = availableStorages.get(selectedStorageIndex);
+        if (inAppsFolder) {
+            loadAppsFolder(getSearchText(), null);
+        } else {
+            loadFolder(currentDir, getSearchText(), null);
+        }
+    }
+
+    private String getSearchText() {
+        return (searchEdit != null && searchEdit.getText() != null)
+                ? searchEdit.getText().toString() : "";
+    }
+
+    private void setSearchTextQuiet(String txt) {
+        updatingSearchText = true;
+        try {
+            searchEdit.setText(txt == null ? "" : txt);
+        } catch (Exception ignored) {
+        }
+        updatingSearchText = false;
+    }
+
+    private List<File> getSelectedFiles() {
+        List<File> list = new ArrayList<>();
+        for (Map.Entry<String, Boolean> entry : selectedMap.entrySet()) {
+            if (Boolean.TRUE.equals(entry.getValue())) {
+                File f = new File(entry.getKey());
+                if (f.exists()) list.add(f);
+            }
+        }
+        return list;
+    }
+
+    private int countSelected() {
+        int c = 0;
+        for (Boolean v : selectedMap.values()) {
+            if (Boolean.TRUE.equals(v)) c++;
+        }
+        return c;
+    }
+
+    private void syncBars() {
+        int count = countSelected();
+        selectAllCheck.setVisibility(selectionMode ? View.VISIBLE : View.GONE);
+        actionRow.setVisibility(count > 0 ? View.VISIBLE : View.GONE);
+        pasteRow.setVisibility((transferMode != null && !transferPaths.isEmpty()) ? View.VISIBLE : View.GONE);
+
+        updatingSelectAll = true;
+        int selectableCount = 0;
+        for (FileEntry e : currentEntries) {
+            if (!e.isVirtualApps) selectableCount++;
+        }
+        selectAllCheck.setChecked(selectableCount > 0 && count == selectableCount);
+        updatingSelectAll = false;
+    }
+
+    private void refreshAdapter(String announcement) {
+        adapterItems.clear();
+        for (FileEntry item : currentEntries) {
+            if (selectionMode) {
+                if (item.isVirtualApps) {
+                    adapterItems.add(item.name);
+                } else {
+                    boolean checked = Boolean.TRUE.equals(selectedMap.get(item.key));
+                    adapterItems.add((checked ? "Checked: " : "Not checked: ") + item.name);
+                }
+            } else {
+                adapterItems.add(item.name);
+            }
+        }
+        adapter.notifyDataSetChanged();
+        syncBars();
+        if (announcement != null) {
+            announce(listView, announcement);
+        }
+    }
+
+    private void loadFolder(String dirPath, String filterText, String announcement) {
+        String normDir = FileHelper.normalizePath(dirPath);
+        if (!FileHelper.isReadableDir(normDir)) {
+            normDir = FileHelper.normalizePath(selectedStorage.path);
+            navStack.clear();
+        }
+        List<FileEntry> nextEntries = new ArrayList<>();
+        List<File> dirs = new ArrayList<>();
+        List<File> files = new ArrayList<>();
+        String query = (filterText == null ? "" : filterText).toLowerCase(Locale.US);
+
+        try {
+            File[] children = new File(normDir).listFiles();
+            if (children != null) {
+                for (File f : children) {
+                    String name = f.getName();
+                    if (query.isEmpty() || name.toLowerCase(Locale.US).contains(query)) {
+                        if (f.isDirectory()) dirs.add(f);
+                        else files.add(f);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            ErrorLogManager.logError(this, "loadFolder", e);
+        }
+
+        Comparator<File> cmp = (a, b) -> a.getName().toLowerCase(Locale.US)
+                .compareTo(b.getName().toLowerCase(Locale.US));
+        Collections.sort(dirs, cmp);
+        Collections.sort(files, cmp);
+
+        boolean isRoot = normDir.equals(FileHelper.normalizePath(selectedStorage.path));
+        if (isRoot && (query.isEmpty() || "apps".contains(query))) {
+            nextEntries.add(new FileEntry(true, true, null, "Apps", "__VIRTUAL_APPS__"));
+        }
+
+        for (File d : dirs) {
+            nextEntries.add(new FileEntry(true, d, d.getName(), FileHelper.makeItemKey(d)));
+        }
+        for (File f : files) {
+            nextEntries.add(new FileEntry(false, f, f.getName(), FileHelper.makeItemKey(f)));
+        }
+
+        currentDir = normDir;
+        currentEntries = nextEntries;
+        refreshAdapter(announcement);
+    }
+
+    private void loadAppsFolder(final String filterText, final String announcement) {
+        final String rootPath = FileHelper.normalizePath(selectedStorage.path);
+        final String query = (filterText == null ? "" : filterText).toLowerCase(Locale.US);
+        new Thread(() -> {
+            List<File> apkFiles = new ArrayList<>();
+            scanApkFiles(new File(rootPath), apkFiles, 0);
+            Comparator<File> cmp = (a, b) -> a.getName().toLowerCase(Locale.US)
+                    .compareTo(b.getName().toLowerCase(Locale.US));
+            Collections.sort(apkFiles, cmp);
+
+            final List<FileEntry> nextEntries = new ArrayList<>();
+            for (File f : apkFiles) {
+                String name = f.getName();
+                if (query.isEmpty() || name.toLowerCase(Locale.US).contains(query)) {
+                    nextEntries.add(new FileEntry(false, f, name, FileHelper.makeItemKey(f)));
+                }
+            }
+            runOnUiThread(() -> {
+                if (!inAppsFolder) return;
+                currentEntries = nextEntries;
+                String msg = announcement != null
+                        ? (nextEntries.isEmpty() ? "No APK files found" : nextEntries.size() + " APK files found")
+                        : null;
+                refreshAdapter(msg);
+            });
+        }).start();
+    }
+
+    private void scanApkFiles(File dir, List<File> out, int depth) {
+        if (dir == null || depth > 6 || !dir.exists() || !dir.isDirectory()) return;
+        String lowerPath = dir.getAbsolutePath().toLowerCase(Locale.US);
+        if (lowerPath.endsWith("/android/data") || lowerPath.endsWith("/android/obb")) return;
+        File[] children;
+        try {
+            children = dir.listFiles();
+        } catch (Exception e) {
+            return;
+        }
+        if (children == null) return;
+        for (File f : children) {
+            if (f.isDirectory()) {
+                scanApkFiles(f, out, depth + 1);
+            } else {
+                String name = f.getName().toLowerCase(Locale.US);
+                if (name.endsWith(".apk")) {
+                    out.add(f);
+                }
+            }
+        }
+    }
+
+    private void openSystemFilePicker() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, REQ_PICK_FILE);
+        } catch (Exception e) {
+            ErrorLogManager.logError(this, "openSystemFilePicker", e);
+            safeToast("File picker open nahi ho saka");
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_FILE && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            try {
+                Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                viewIntent.setDataAndType(uri, getContentResolver().getType(uri));
+                viewIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(viewIntent);
+            } catch (Exception e) {
+                ErrorLogManager.logError(this, "openPickedFile", e);
+                safeToast("File open nahi ho saki");
+            }
+        }
+    }
+
+    private void openExternalFile(File fileObj) {
+        try {
+            File target = FileHelper.copyToCacheForShare(this, fileObj);
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(FileHelper.buildShareUri(this, target), FileHelper.detectMimeType(fileObj));
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(intent);
+        } catch (Exception e) {
+            ErrorLogManager.logError(this, "openExternalFile", e);
+            safeToast("Is file ke liye koi app available nahi");
+        }
+    }
+
+    private void shareSelectedFiles() {
+        List<File> files = getSelectedFiles();
+        if (files.isEmpty()) return;
+        try {
+            ArrayList<Uri> uris = new ArrayList<>();
+            for (File f : files) {
+                if (f.isFile()) {
+                    File cached = FileHelper.copyToCacheForShare(this, f);
+                    uris.add(FileHelper.buildShareUri(this, cached));
+                }
+            }
+            if (uris.isEmpty()) {
+                safeToast("Sirf files share ki ja sakti hain");
+                return;
+            }
+            Intent shareIntent;
+            if (uris.size() == 1) {
+                shareIntent = new Intent(Intent.ACTION_SEND);
+                shareIntent.setType(FileHelper.detectMimeType(files.get(0)));
+                shareIntent.putExtra(Intent.EXTRA_STREAM, uris.get(0));
+            } else {
+                shareIntent = new Intent(Intent.ACTION_SEND_MULTIPLE);
+                shareIntent.setType("*/*");
+                shareIntent.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
+            }
+            shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(shareIntent, "Share via"));
+        } catch (Exception e) {
+            ErrorLogManager.logError(this, "shareSelectedFiles", e);
+            safeToast("Share karne mein masla aaya");
+        }
+    }
+
+    private void startTransfer(String mode) {
+        List<File> files = getSelectedFiles();
+        if (files.isEmpty()) return;
+        transferMode = mode;
+        transferPaths.clear();
+        for (File f : files) {
+            transferPaths.add(f.getAbsolutePath());
+        }
+        selectionMode = false;
+        selectedMap.clear();
+        refreshAdapter(mode.equals("move") ? "Move mode active. Select folder and press Paste."
+                : "Copy mode active. Select folder and press Paste.");
+    }
+
+    private void performPaste() {
+        if (transferMode == null || transferPaths.isEmpty()) return;
+        final String mode = transferMode;
+        final List<String> paths = new ArrayList<>(transferPaths);
+        final File destDir = new File(currentDir);
+
+        new Thread(() -> {
+            int success = 0;
+            int fail = 0;
+            for (String p : paths) {
+                File src = new File(p);
+                if (!src.exists()) {
+                    fail++;
+                    continue;
+                }
+                File dst = FileHelper.resolveNonConflictingDestination(destDir, src.getName());
+                try {
+                    if ("move".equals(mode)) {
+                        if (src.renameTo(dst)) {
+                            success++;
+                        } else if (FileHelper.copyRecursively(src, dst) && FileHelper.deleteRecursively(src)) {
+                            success++;
+                        } else {
+                            fail++;
+                        }
+                    } else {
+                        if (FileHelper.copyRecursively(src, dst)) success++;
+                        else fail++;
+                    }
+                } catch (Exception e) {
+                    ErrorLogManager.logError(MainActivity.this, "performPaste", e);
+                    fail++;
+                }
+            }
+            final int okCount = success;
+            final int errCount = fail;
+            runOnUiThread(() -> {
+                transferMode = null;
+                transferPaths.clear();
+                String msg = ("move".equals(mode) ? "Moved: " : "Copied: ") + okCount
+                        + (errCount > 0 ? ", Failed: " + errCount : "");
+                safeToast(msg);
+                loadFolder(currentDir, getSearchText(), msg);
+            });
+        }).start();
+    }
+
+    private void confirmDeleteSelected() {
+        final List<File> files = getSelectedFiles();
+        if (files.isEmpty()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Delete Confirmation")
+                .setMessage(files.size() + " selected item(s) permanently delete kar diye jayein?")
+                .setPositiveButton("Delete", (d, w) -> {
+                    int deleted = 0;
+                    for (File f : files) {
+                        if (FileHelper.deleteRecursively(f)) deleted++;
+                    }
+                    selectionMode = false;
+                    selectedMap.clear();
+                    String msg = "Deleted " + deleted + " item(s)";
+                    safeToast(msg);
+                    loadFolder(currentDir, getSearchText(), msg);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showRenameSingleDialog(final File targetFile) {
+        final String currentName = targetFile.getName();
+        final EditText input = new EditText(this);
+        input.setText(currentName);
+        input.setSingleLine(true);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Rename")
+                .setView(input)
+                .setPositiveButton("OK", (d, w) -> {
+                    String newName = input.getText().toString().trim();
+                    if (!newName.isEmpty() && !newName.equals(currentName)) {
+                        File dst = new File(targetFile.getParentFile(), newName);
+                        if (targetFile.renameTo(dst)) {
+                            selectionMode = false;
+                            selectedMap.clear();
+                            loadFolder(currentDir, getSearchText(), "Renamed to " + newName);
+                        } else {
+                            safeToast("Rename nahi ho saka");
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showCreateFolderDialog() {
+        final EditText input = new EditText(this);
+        input.setHint("Folder name");
+        input.setSingleLine(true);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Create Folder")
+                .setView(input)
+                .setPositiveButton("OK", (d, w) -> {
+                    String rawName = input.getText().toString().trim();
+                    if (!rawName.isEmpty()) {
+                        File newDir = new File(currentDir, rawName);
+                        if (newDir.mkdirs()) {
+                            setSearchTextQuiet("");
+                            loadFolder(currentDir, "", "Folder created");
+                        } else {
+                            safeToast("Folder nahi ban saka");
+                        }
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showStorageSwitcherDialog() {
+        availableStorages = FileHelper.getAvailableStorages(this);
+        String currentRoot = (selectedStorage != null) ? FileHelper.normalizePath(selectedStorage.path) : "";
+        int checkedIndex = 0;
+        String[] labels = new String[availableStorages.size()];
+        for (int i = 0; i < availableStorages.size(); i++) {
+            FileHelper.StorageItem item = availableStorages.get(i);
+            labels[i] = item.label;
+            if (FileHelper.normalizePath(item.path).equals(currentRoot)) {
+                checkedIndex = i;
+            }
+        }
+        selectedStorageIndex = checkedIndex;
+
+        new AlertDialog.Builder(this)
+                .setTitle("Open File - Select Storage")
+                .setSingleChoiceItems(labels, checkedIndex, (dlg, which) -> {
+                    selectedStorageIndex = which;
+                    selectedStorage = availableStorages.get(which);
+                    inAppsFolder = false;
+                    navStack.clear();
+                    selectionMode = false;
+                    selectedMap.clear();
+                    setSearchTextQuiet("");
+                    dlg.dismiss();
+                    loadFolder(selectedStorage.path, "", "Opened " + selectedStorage.label);
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showMoreOptionDialog() {
+        boolean hasSelection = selectionMode || countSelected() > 0;
+        boolean isRoot = FileHelper.normalizePath(currentDir)
+                .equals(FileHelper.normalizePath(selectedStorage.path));
+
+        List<String> optionList = new ArrayList<>();
+        if (hasSelection) {
+            optionList.add("Rename");
+        } else {
+            optionList.add("Create Folder");
+            if (availableStorages.size() > 1) {
+                optionList.add("Switch Storage");
+            }
+            if (isRoot) {
+                optionList.add(FileHelper.getFormatStorageLabel(selectedStorage));
+            }
+        }
+
+        final String[] options = optionList.toArray(new String[0]);
+        new AlertDialog.Builder(this)
+                .setTitle("More option")
+                .setItems(options, (dlg, which) -> {
+                    String chosen = options[which];
+                    if ("Rename".equals(chosen)) {
+                        List<File> files = getSelectedFiles();
+                        if (!files.isEmpty()) showRenameSingleDialog(files.get(0));
+                    } else if ("Create Folder".equals(chosen)) {
+                        showCreateFolderDialog();
+                    } else if ("Switch Storage".equals(chosen)) {
+                        showStorageSwitcherDialog();
+                    } else if (chosen.startsWith("Format ")) {
+                        safeToast("Safety ke liye storage format System Settings se karein");
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void handleBackAction() {
+        if (selectionMode || countSelected() > 0) {
+            selectionMode = false;
+            selectedMap.clear();
+            refreshAdapter("Selection cleared");
+            return;
+        }
+        if (inAppsFolder) {
+            inAppsFolder = false;
+            String prev = navStack.isEmpty() ? FileHelper.normalizePath(selectedStorage.path) : navStack.remove(navStack.size() - 1);
+            setSearchTextQuiet("");
+            loadFolder(prev, "", null);
+            return;
+        }
+        if (!navStack.isEmpty()) {
+            String prev = navStack.remove(navStack.size() - 1);
+            setSearchTextQuiet("");
+            loadFolder(prev, "", "Back to previous folder");
+            return;
+        }
+        stopPlayer(true);
+        finish();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            handleBackAction();
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
+    }
+
+    // ==================== MEDIA PLAYER ====================
+
+    private AudioAttributes buildSystemAudioAttributes() {
+        return new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build();
+    }
+
+    private void setPlayerVolume(float vol) {
+        float v = Math.max(0.0f, Math.min(1.0f, vol));
+        try {
+            if (mediaPlayer != null) mediaPlayer.setVolume(v, v);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void requestAudioFocus() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            if (focusListener == null) {
+                focusListener = focusChange -> {
+                    if (focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+                            || focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        setPlayerVolume(0.12f);
+                    } else if (focusChange == AudioManager.AUDIOFOCUS_GAIN) {
+                        setPlayerVolume(1.0f);
+                    } else if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
+                        try {
+                            if (mediaPlayer != null && mediaPlayer.isPlaying()) {
+                                mediaPlayer.pause();
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                };
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                AudioFocusRequest req = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                        .setAudioAttributes(buildSystemAudioAttributes())
+                        .setAcceptsDelayedFocusGain(true)
+                        .setWillPauseWhenDucked(false)
+                        .setOnAudioFocusChangeListener(focusListener)
+                        .build();
+                if (audioFocusRequest != null) {
+                    am.abandonAudioFocusRequest(audioFocusRequest);
+                }
+                audioFocusRequest = req;
+                int res = am.requestAudioFocus(req);
+                hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                        || res == AudioManager.AUDIOFOCUS_REQUEST_DELAYED);
+            } else {
+                if (!hasAudioFocus) {
+                    am.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+                    hasAudioFocus = true;
+                }
+            }
+        } catch (Exception e) {
+            ErrorLogManager.logError(this, "requestAudioFocus", e);
+        }
+    }
+
+    private void releaseAudioFocus() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioFocusRequest != null) {
+                am.abandonAudioFocusRequest(audioFocusRequest);
+                audioFocusRequest = null;
+            } else if (focusListener != null && hasAudioFocus) {
+                am.abandonAudioFocus(focusListener);
+            }
+        } catch (Exception ignored) {
+        }
+        hasAudioFocus = false;
+    }
+
+    private void applyEqualizer(int sessionId) {
+        try {
+            if (equalizerFx != null) {
+                equalizerFx.release();
+                equalizerFx = null;
+            }
+            if (sessionId <= 0) return;
+            Equalizer eq = new Equalizer(0, sessionId);
+            eq.setEnabled(true);
+            short bands = eq.getNumberOfBands();
+            short[] range = eq.getBandLevelRange();
+            short maxLevel = (range != null && range.length > 1) ? range[1] : 1000;
+            short boost = (short) Math.max(0, Math.min(maxLevel, (int) ((eqValues[eqIndex] - 1.0f) * maxLevel)));
+            for (short b = 0; b < bands; b++) {
+                eq.setBandLevel(b, boost);
+            }
+            equalizerFx = eq;
+        } catch (Exception e) {
+            ErrorLogManager.logError(this, "applyEqualizer", e);
+        }
+    }
+
+    private void applyPlaybackParams() {
+        try {
+            if (mediaPlayer == null) return;
+            PlaybackParams params = mediaPlayer.getPlaybackParams();
+            if (params == null) return;
+            float pit = pitchValues[pitchIndex];
+            params.setSpeed(speedValues[speedIndex]);
+            params.setPitch(pit <= 0f ? 1.0f : pit);
+            mediaPlayer.setPlaybackParams(params);
+        } catch (Exception e) {
+            ErrorLogManager.logError(this, "applyPlaybackParams", e);
+        }
+    }
+
+    private void updatePlayerLabels() {
+        try {
+            if (mediaList.isEmpty() || mediaIndex < 0 || mediaIndex >= mediaList.size()) return;
+            MediaItem item = mediaList.get(mediaIndex);
+            if (titleTvRef != null) {
+                titleTvRef.setText(item.name);
+                titleTvRef.setContentDescription(item.name);
+            }
+            int pos = 0;
+            int dur = 0;
+            boolean playing = false;
+            if (mediaPlayer != null) {
+                pos = Math.max(0, mediaPlayer.getCurrentPosition());
+                dur = Math.max(0, mediaPlayer.getDuration());
+                playing = mediaPlayer.isPlaying();
+            }
+            int pct = dur > 0 ? Math.min(100, Math.max(0, (pos * 100) / dur)) : 0;
+            String infoText = FileHelper.formatTime(pos) + " / " + FileHelper.formatTime(dur) + "  |  " + pct + "%";
+            if (progressTvRef != null) {
+                progressTvRef.setText(infoText);
+                progressTvRef.setContentDescription(infoText);
+            }
+            if (playPauseBtnRef != null) {
+                String lbl = playing ? "Pause" : "Play";
+                playPauseBtnRef.setText(lbl);
+                playPauseBtnRef.setContentDescription(lbl);
+            }
+            if (repeatBtnRef != null) {
+                String rLbl = repeatEnabled ? "Repeat: On" : "Repeat: Off";
+                repeatBtnRef.setText(rLbl);
+                repeatBtnRef.setContentDescription(rLbl);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void startProgressTimer() {
+        if (playerTickRunnable != null) {
+            playerHandler.removeCallbacks(playerTickRunnable);
+        }
+        playerTickRunnable = () -> {
+            updatePlayerLabels();
+            if (playerDialog != null && playerDialog.isShowing()) {
+                playerHandler.postDelayed(playerTickRunnable, 1000);
+            }
+        };
+        playerHandler.postDelayed(playerTickRunnable, 500);
+    }
+
+    private void stopPlayer(boolean dismissDlg) {
+        if (playerTickRunnable != null) {
+            playerHandler.removeCallbacks(playerTickRunnable);
+            playerTickRunnable = null;
+        }
+        releaseAudioFocus();
+        try {
+            if (equalizerFx != null) {
+                equalizerFx.release();
+                equalizerFx = null;
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (mediaPlayer != null) {
+                try { mediaPlayer.stop(); } catch (Exception ignored) {}
+                try { mediaPlayer.reset(); } catch (Exception ignored) {}
+                try { mediaPlayer.release(); } catch (Exception ignored) {}
+                mediaPlayer = null;
+            }
+        } catch (Exception ignored) {
+        }
+        if (dismissDlg && playerDialog != null) {
+            try {
+                playerDialog.dismiss();
+            } catch (Exception ignored) {
+            }
+            playerDialog = null;
+        }
+    }
+
+    private void onMediaEnded() {
+        if (repeatEnabled) {
+            playMediaAtIndex(mediaIndex);
+        } else if (!mediaList.isEmpty()) {
+            playMediaAtIndex((mediaIndex + 1) % mediaList.size());
+        }
+    }
+
+    private void playMediaAtIndex(int idx) {
+        if (mediaList.isEmpty()) return;
+        if (idx < 0) idx = mediaList.size() - 1;
+        else if (idx >= mediaList.size()) idx = 0;
+        mediaIndex = idx;
+
+        MediaItem item = mediaList.get(mediaIndex);
+        stopPlayer(false);
+        requestAudioFocus();
+        try {
+            MediaPlayer mp = new MediaPlayer();
+            mp.setAudioAttributes(buildSystemAudioAttributes());
+            mp.setDataSource(item.path);
+            mp.setOnCompletionListener(m -> onMediaEnded());
+            mp.prepare();
+            mp.setVolume(1.0f, 1.0f);
+            mp.start();
+            mediaPlayer = mp;
+            applyEqualizer(mp.getAudioSessionId());
+            applyPlaybackParams();
+        } catch (Exception e) {
+            ErrorLogManager.logError(this, "playMediaAtIndex", e);
+            safeToast("Playback error: " + e.getMessage());
+        }
+        updatePlayerLabels();
+        startProgressTimer();
+    }
+
+    private void openPlayerDialog(File clickedFile) {
+        mediaList.clear();
+        int startIdx = 0;
+        String clickedNorm = FileHelper.normalizePath(clickedFile.getAbsolutePath());
+
+        for (FileEntry entry : currentEntries) {
+            if (!entry.isDir && FileHelper.isMediaFile(entry.name)) {
+                String p = FileHelper.normalizePath(entry.file.getAbsolutePath());
+                mediaList.add(new MediaItem(entry.name, p));
+                if (p.equals(clickedNorm)) {
+                    startIdx = mediaList.size() - 1;
+                }
+            }
+        }
+        if (mediaList.isEmpty()) {
+            mediaList.add(new MediaItem(clickedFile.getName(), clickedNorm));
+        }
+
+        stopPlayer(true);
+
+        playerDialog = new Dialog(this, android.R.style.Theme_DeviceDefault_Light_NoActionBar_Fullscreen);
+        playerDialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(LinearLayout.VERTICAL);
+        layout.setPadding(24, 36, 24, 30);
+        layout.setBackgroundColor(Color.parseColor("#102027"));
+
+        TextView titleTv = new TextView(this);
+        titleTv.setTextSize(19);
+        titleTv.setTextColor(Color.WHITE);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTvRef = titleTv;
+
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        statusLp.setMargins(0, 20, 0, 20);
+
+        TextView progressTv = new TextView(this);
+        progressTv.setTextSize(14);
+        progressTv.setTextColor(Color.parseColor("#80DEEA"));
+        progressTvRef = progressTv;
+
+        Button repeatBtn = new Button(this);
+        repeatBtn.setTextSize(13);
+        repeatBtn.setTextColor(Color.WHITE);
+        repeatBtn.setBackgroundColor(Color.parseColor("#37474F"));
+        repeatBtnRef = repeatBtn;
+
+        statusRow.addView(progressTv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        statusRow.addView(repeatBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout controlsRow = new LinearLayout(this);
+        controlsRow.setOrientation(LinearLayout.HORIZONTAL);
+        controlsRow.setGravity(Gravity.CENTER);
+
+        Button prevBtn = makeCtrlBtn(controlsRow, "Previous", "#1976D2");
+        Button playPauseBtn = makeCtrlBtn(controlsRow, "Pause", "#00897B");
+        Button nextBtn = makeCtrlBtn(controlsRow, "Next", "#1976D2");
+        Button playerMoreBtn = makeCtrlBtn(controlsRow, "More option", "#455A64");
+        playPauseBtnRef = playPauseBtn;
+
+        Button dlgBackBtn = new Button(this);
+        dlgBackBtn.setText("Back");
+        dlgBackBtn.setContentDescription("Back");
+        dlgBackBtn.setTextSize(16);
+        dlgBackBtn.setTextColor(Color.WHITE);
+        dlgBackBtn.setBackgroundColor(Color.parseColor("#C62828"));
+        LinearLayout.LayoutParams dlgBackLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        dlgBackLp.setMargins(0, 24, 0, 0);
+
+        layout.addView(titleTv);
+        layout.addView(statusRow, statusLp);
+        layout.addView(controlsRow);
+        layout.addView(dlgBackBtn, dlgBackLp);
+
+        repeatBtn.setOnClickListener(v -> {
+            repeatEnabled = !repeatEnabled;
+            updatePlayerLabels();
+        });
+        prevBtn.setOnClickListener(v -> playMediaAtIndex(mediaIndex - 1));
+        playPauseBtn.setOnClickListener(v -> {
+            try {
+                if (mediaPlayer != null) {
+                    if (mediaPlayer.isPlaying()) {
+                        mediaPlayer.pause();
+                    } else {
+                        requestAudioFocus();
+                        mediaPlayer.start();
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            updatePlayerLabels();
+        });
+        nextBtn.setOnClickListener(v -> playMediaAtIndex(mediaIndex + 1));
+
+        playerMoreBtn.setOnClickListener(v -> showPlayerMoreOptionsDialog());
+
+        dlgBackBtn.setOnClickListener(v -> stopPlayer(true));
+        playerDialog.setOnDismissListener(d -> stopPlayer(false));
+        playerDialog.setContentView(layout);
+        playerDialog.show();
+
+        playMediaAtIndex(startIdx);
+    }
+
+    private void showPlayerMoreOptionsDialog() {
+        String[] options = {
+                "Speed (" + speedLabels[speedIndex] + ")",
+                "Pitch (" + pitchLabels[pitchIndex] + ")",
+                "Equalizer (" + eqLabels[eqIndex] + ")"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("More option")
+                .setItems(options, (dlg, which) -> {
+                    if (which == 0) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Speed")
+                                .setSingleChoiceItems(speedLabels, speedIndex, (d, i) -> {
+                                    speedIndex = i;
+                                    applyPlaybackParams();
+                                    updatePlayerLabels();
+                                    d.dismiss();
+                                })
+                                .setNegativeButton("Cancel", null)
+                                .show();
+                    } else if (which == 1) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Pitch")
+                                .setSingleChoiceItems(pitchLabels, pitchIndex, (d, i) -> {
+                                    pitchIndex = i;
+                                    applyPlaybackParams();
+                                    updatePlayerLabels();
+                                    d.dismiss();
+                                })
+                                .setNegativeButton("Cancel", null)
+                                .show();
+                    } else if (which == 2) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("Equalizer")
+                                .setSingleChoiceItems(eqLabels, eqIndex, (d, i) -> {
+                                    eqIndex = i;
+                                    if (mediaPlayer != null) {
+                                        applyEqualizer(mediaPlayer.getAudioSessionId());
+                                    }
+                                    updatePlayerLabels();
+                                    d.dismiss();
+                                })
+                                .setNegativeButton("Cancel", null)
+                                .show();
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private Button makeCtrlBtn(LinearLayout parent, String label, String hexColor) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setContentDescription(label);
+        b.setTextSize(12);
+        b.setTextColor(Color.WHITE);
+        b.setBackgroundColor(Color.parseColor(hexColor));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(4, 0, 4, 0);
+        parent.addView(b, lp);
+        return b;
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopPlayer(true);
+        super.onDestroy();
+    }
+}
