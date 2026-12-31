@@ -1,0 +1,6 @@
+-keep class com.filemanager.premium.MainActivity { *; }
+-keep class androidx.core.content.FileProvider { *; }
+-keepattributes SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
+-dontwarn kotlin.**
+-dontwarn androidx.**
