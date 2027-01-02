@@ -1,0 +1,20 @@
+{
+  "appName": "File Manager premium",
+  "versionCode": 10100,
+  "versionName": "1.1",
+  "minVersionCode": 0,
+  "apkUrl": "",
+  "changelog": "Initial release",
+  "force": false,
+  "noticeOn": false,
+  "noticeTitle": "",
+  "noticeMsg": "",
+  "noticeBtn": "",
+  "noticeUrl": "",
+  "maintenance": false,
+  "maintenanceMsg": "App is under maintenance. Please try again later.",
+  "blocked": false,
+  "blockMsg": "This app has been temporarily blocked.",
+  "blockBtn": "",
+  "blockUrl": ""
+}
